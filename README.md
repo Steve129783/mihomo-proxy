@@ -61,8 +61,14 @@ proxy sub set
 
 - 订阅写操作依赖 PyYAML。优先使用当前 Python 环境，缺少依赖时自动尝试 `/usr/bin/python3`。Debian/Ubuntu 可安装 `python3-yaml`。
 - 在用户配置中，`MIHOMO_CONFIG` 默认指向 `/etc/mihomo/config.yaml`，`MIHOMO_BIN` 默认为 PATH 中的 `mihomo`。请确保配置文件与控制接口属于同一个本机实例，运行用户可读写配置及所在目录，Mihomo 可读取该用户创建的 600 权限文件。
-- 支持包含内联 `proxies` 的 Mihomo YAML，最大 16 MiB。提供 `proxy-groups` 或 `rules` 时整段替换对应部分，省略时沿用本机配置。节点名、组引用和 CLI 策略组须兼容。仅使用可信来源，规则会影响流量走向。外部 provider 和 Base64 节点列表暂不支持。
+- 支持包含内联 `proxies` 的 Mihomo YAML，最大 16 MiB。提供 `proxy-groups` 或 `rules` 时整段替换对应部分，省略时沿用本机配置。仅提供节点时，工具会刷新手动组和测速组。其他组优先保留仍可用的节点，原节点全部失效时使用新节点列表。仅使用可信来源，规则会影响流量走向。外部 provider 和 Base64 节点列表暂不支持。
 - 端口、控制接口、认证、DNS、TUN 等其他字段沿用本机值。写入 YAML 时会重新排版，注释不会保留。
+
+### 策略组匹配
+
+优先匹配配置的手动组名及带前缀的同名组，再检查 MATCH 规则指向的选择组及其唯一的下级选择组。只有一个手动组时直接使用该组。仍有歧义时，按提示把目标组名写入用户配置的 `SELECTOR_GROUP` 后重试。
+
+工具复用手动组中的 url-test 测速组，必要时补充测速组。实际选用的两个组名随订阅保存，可运行 `proxy sub status` 查看。回滚时一并恢复。
 
 ### 验证与恢复
 

@@ -294,7 +294,80 @@ def fetch_subscription(url: str) -> dict:
     raise RuntimeError("未取得可用订阅：" + "；".join(errors))
 
 
-def merge_subscription(current: str, remote: dict) -> str:
+def adapt_groups(config: dict, old_names: set, nodes_only: bool) -> tuple:
+    groups = config.setdefault("proxy-groups", [])
+    if not isinstance(groups, list) or not all(
+        isinstance(g, dict) and isinstance(g.get("name"), str)
+        and isinstance(g.get("proxies", []), list) for g in groups
+    ):
+        raise RuntimeError("订阅策略组格式无效。")
+    names = [node["name"] for node in config["proxies"]]
+    by_name = {g["name"]: g for g in groups}
+    if nodes_only:
+        # A node-only feed has no replacement for references to expired nodes.
+        for group in groups:
+            members = group.get("proxies", [])
+            if any(n in old_names and n not in names for n in members):
+                retained = [n for n in members if n not in old_names]
+                matching = [n for n in members if n in names]
+                group["proxies"] = retained + (matching or names)
+
+    selectors = {g["name"]: g for g in groups if g.get("type") == "select"}
+    selector = selectors.get(SELECTOR_GROUP)
+    if not selector:
+        # Decorations such as country flags and spaces vary by subscription.
+        matches = [g for name, g in selectors.items()
+                   if normalize(name).endswith(normalize(SELECTOR_GROUP))]
+        if len(matches) == 1:
+            selector = matches[0]
+    if not selector:
+        for rule in config.get("rules", []):
+            if isinstance(rule, str) and rule.strip().startswith("MATCH,"):
+                target = selectors.get(rule.split(",")[1].strip())
+                if target:
+                    nested = [selectors[n] for n in target.get("proxies", []) if n in selectors]
+                    selector = nested[0] if len(nested) == 1 else target
+                break
+    if not selector and len(selectors) == 1:
+        selector = next(iter(selectors.values()))
+    if not selector and selectors:
+        choices = "、".join(str(n).replace("\n", " ") for n in selectors)
+        raise RuntimeError(f"请在用户配置中指定 SELECTOR_GROUP，可选组：{choices}")
+    if not selector:
+        if groups or SELECTOR_GROUP in names:
+            raise RuntimeError("订阅缺少可用的 select 手动策略组。")
+        selector = {"name": SELECTOR_GROUP, "type": "select", "proxies": names.copy()}
+        groups.append(selector)
+        config.setdefault("rules", [f"MATCH,{SELECTOR_GROUP}"])
+
+    members = selector.setdefault("proxies", [])
+    auto_groups = {name: g for name, g in by_name.items()
+                   if g.get("type") == "url-test" and
+                   (g.get("proxies") or g.get("include-all") or g.get("include-all-proxies"))}
+    auto = next((n for n in members if n in auto_groups), None)
+    if CANDIDATE_GROUP in auto_groups and (CANDIDATE_GROUP in members or not auto):
+        auto = CANDIDATE_GROUP
+    if not auto and len(auto_groups) == 1:
+        auto = next(iter(auto_groups))
+    if not auto:
+        auto = CANDIDATE_GROUP
+        while auto in by_name or auto in names or auto == selector["name"]:
+            auto += "-auto"
+        groups.append({"name": auto, "type": "url-test", "proxies": names.copy(),
+                       "url": CONFIG["TEST_URL"], "interval": 300, "lazy": True})
+    if nodes_only:
+        for group in (selector, auto_groups.get(auto)):
+            if group:
+                entries = group.get("proxies", [])
+                entries[:] = [n for n in entries if n not in old_names and n not in names] + names
+    if not any(n in names for n in members) and not selector.get("include-all") and not selector.get("include-all-proxies"):
+        members.extend(names)
+    if auto not in members:
+        members.append(auto)
+    return selector["name"], auto
+
+
+def merge_subscription(current: str, remote: dict) -> tuple:
     yaml = load_yaml_module()
     try:
         local = yaml.safe_load(current)
@@ -312,23 +385,15 @@ def merge_subscription(current: str, remote: dict) -> str:
         raise RuntimeError("订阅缺少有效的内联节点。")
     if len({node["name"] for node in nodes}) != len(nodes):
         raise RuntimeError("订阅中存在重名节点。")
+    old_names = {node["name"] for node in local.get("proxies", [])}
     local["proxies"] = nodes
     for field in ("proxy-groups", "rules"):
         if field in remote:
             if not isinstance(remote[field], list) or not remote[field]:
                 raise RuntimeError(f"订阅中的 {field} 必须为非空列表。")
             local[field] = remote[field]
-    groups = local.get("proxy-groups")
-    if not isinstance(groups, list) or not all(isinstance(g, dict) for g in groups):
-        raise RuntimeError("缺少有效的策略组。")
-    by_name = {g["name"]: g for g in groups if isinstance(g.get("name"), str)}
-    selector = by_name.get(SELECTOR_GROUP, {})
-    candidates = by_name.get(CANDIDATE_GROUP, {})
-    choices = selector.get("proxies")
-    if (selector.get("type") != "select" or not isinstance(choices, list)
-            or CANDIDATE_GROUP not in choices or not candidates.get("proxies")):
-        raise RuntimeError("策略组不兼容，请检查 SELECTOR_GROUP 和 CANDIDATE_GROUP。")
-    return yaml.safe_dump(local, allow_unicode=True, sort_keys=False)
+    pair = adapt_groups(local, old_names, "proxy-groups" not in remote)
+    return yaml.safe_dump(local, allow_unicode=True, sort_keys=False), pair
 
 
 def atomic_write(path: Path, text: str) -> None:
@@ -358,15 +423,16 @@ def validate_config(path: Path, content: str) -> None:
             raise RuntimeError("Mihomo 配置校验失败，请检查节点、规则和 MIHOMO_BIN。") from None
 
 
-def reload_config(content: str) -> None:
+def reload_config(content: str, pair: tuple) -> None:
+    selector, candidate = pair
     expected = load_yaml_module().safe_load(content)
     api("/configs?force=true", method="PUT", payload={"payload": content}, timeout=45)
     api("/configs")
     proxies = get_all_proxies()
     if any(node["name"] not in proxies for node in expected.get("proxies", [])):
         raise RuntimeError("重载后节点列表不完整。")
-    if (CANDIDATE_GROUP not in proxies.get(SELECTOR_GROUP, {}).get("all", [])
-            or not proxies.get(CANDIDATE_GROUP, {}).get("all")):
+    if (candidate not in proxies.get(selector, {}).get("all", [])
+            or not proxies.get(candidate, {}).get("all")):
         raise RuntimeError("重载后未找到可用策略组。")
 
 
@@ -391,7 +457,7 @@ def restore_pending(path: Path) -> None:
         raise RuntimeError("恢复未完成，请检查 Mihomo API 和配置权限，修复后重试。") from None
 
 
-def apply_config(path: Path, old: str, new: str, old_url: str, url: str) -> None:
+def apply_config(path: Path, old: str, new: str, state: dict, url: str, pair: tuple) -> None:
     validate_config(path, new)
     try:
         api("/configs")
@@ -400,10 +466,12 @@ def apply_config(path: Path, old: str, new: str, old_url: str, url: str) -> None
     if path.read_bytes() != old.encode():
         raise RuntimeError("配置已被其他程序更新，请重试。")
     # 提交前保留原配置。中途退出时，下次写操作会先恢复。
-    pending = dict(path=str(path), url=url, previous_url=old_url, previous_config=old)
+    pending = dict(path=str(path), url=url, previous_url=state["url"], previous_config=old,
+                   groups=pair, previous_groups=state.get("groups", [SELECTOR_GROUP, CANDIDATE_GROUP]),
+                   preferences=[SELECTOR_GROUP, CANDIDATE_GROUP])
     atomic_write(PENDING, json.dumps(pending, ensure_ascii=False))
     try:
-        reload_config(new)
+        reload_config(new, pair)
         atomic_write(path, new)
         os.replace(PENDING, STATE)
     except (Exception, KeyboardInterrupt):
@@ -446,6 +514,8 @@ def run_subscription(action: str, args: list[str]) -> None:
         host = urllib.parse.urlsplit(old_url).hostname
         print("订阅：" + (f"https://{host}/***" if host else "未设置"))
         print("回滚备份：" + ("可用" if "previous_config" in state else "无"))
+        if state.get("groups"):
+            print("手动组：{}，测速组：{}".format(*state["groups"]))
         if PENDING.exists():
             print("上次操作中断，下次写操作将先恢复。")
         return
@@ -461,6 +531,7 @@ def run_subscription(action: str, args: list[str]) -> None:
             raise RuntimeError("没有可回滚的备份。")
         new = state["previous_config"]
         url = state["previous_url"]
+        pair = state.get("previous_groups", [SELECTOR_GROUP, CANDIDATE_GROUP])
     else:
         url = old_url
         if action == "set":
@@ -469,11 +540,12 @@ def run_subscription(action: str, args: list[str]) -> None:
                 url = args[0] if args else getpass.getpass("订阅地址（隐藏输入）：").strip()
         if not url:
             raise RuntimeError("请先使用 proxy sub set 设置订阅。")
-        new = merge_subscription(old, fetch_subscription(url))
+        new, pair = merge_subscription(old, fetch_subscription(url))
         if new == old and old_url == url:
             print("订阅配置无变化。")
             return
-    apply_config(path, old, new, old_url, url)
+    apply_config(path, old, new, state, url, pair)
+    print(f"手动组：{pair[0]}，测速组：{pair[1]}")
     print("已回滚配置和订阅地址。" if action == "rollback" else "订阅已更新并完成热重载。")
 
 
@@ -503,9 +575,15 @@ def show_help() -> None:
 
 
 def main() -> int:
+    global SELECTOR_GROUP, CANDIDATE_GROUP
     args = sys.argv[1:]
     command = args[0].casefold() if args else "status"
     try:
+        if command in ("status", "list", "test", "use", "auto") and STATE.exists():
+            state = read_state(STATE)
+            preferences = state.get("preferences")
+            if preferences == [SELECTOR_GROUP, CANDIDATE_GROUP] and state.get("groups"):
+                SELECTOR_GROUP, CANDIDATE_GROUP = state["groups"]
         if command == "status":
             cmd_status()
         elif command == "list":
