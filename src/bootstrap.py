@@ -46,6 +46,29 @@ def systemctl(*args):
     subprocess.run(["systemctl", "--user", *args], check=True)
 
 
+def ensure_boot_start():
+    uid = str(os.getuid())
+    enabled = subprocess.run(
+        ["systemctl", "--user", "is-enabled", UNIT.name], stdout=subprocess.PIPE, text=True
+    )
+    if enabled.returncode or enabled.stdout.strip() != "enabled":
+        raise RuntimeError("用户服务未持久启用，请检查 systemctl --user is-enabled mihomo-proxy。")
+
+    query = ["loginctl", "show-user", uid, "--property=Linger", "--value"]
+    if subprocess.check_output(query, text=True).strip() != "yes":
+        command = ["loginctl", "enable-linger", uid]
+        result = subprocess.run(["loginctl", "--no-ask-password", "enable-linger", uid])
+        if result.returncode and shutil.which("sudo"):
+            print("启用当前用户的无人登录自启动需要管理员授权。", flush=True)
+            subprocess.run(["sudo", *command])
+        if subprocess.check_output(query, text=True).strip() != "yes":
+            raise RuntimeError(
+                f"无人登录自启动未生效。请管理员执行 loginctl enable-linger {uid}，"
+                "然后重新运行 ./install.sh --with-mihomo。"
+            )
+    print("已确认无人登录开机自启动（Linger=yes）。")
+
+
 def download_core(folder):
     arch = platform.machine()
     if arch not in PACKAGES:
@@ -136,6 +159,7 @@ def main():
     if not CORE.is_file() or not YAML.is_file():
         raise RuntimeError(f"安装目录不完整，请检查 {DATA}")
     activate()
+    ensure_boot_start()
 
 
 if __name__ == "__main__":

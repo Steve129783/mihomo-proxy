@@ -19,7 +19,19 @@ proxy status
 
 安装器从 [Mihomo 官方发布页](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.36) 下载固定版本，按架构核对 SHA-256，再解压至 `~/.local/share/mihomo-proxy/`。控制接口使用随机生成的本机密钥，配置文件权限为 600。首次订阅前默认直连，首次回滚恢复该状态。再次运行会复用已安装的内核和配置。
 
-用户服务 `mihomo-proxy.service` 登录后自动启动。用 `systemctl --user status mihomo-proxy` 查看运行状态。无登录会话也需持续运行的服务器可按需执行 `loginctl enable-linger "$USER"`。
+### 无人登录开机自启动
+
+`./install.sh --with-mihomo` 会启用并启动用户服务 `mihomo-proxy.service`，确认代理就绪后自动为当前用户启用 systemd 的 Linger。这样设备开机后即可启动 Mihomo，退出 SSH 后也能继续运行。Linger 对该用户的整个 systemd 用户管理器生效，包括其他已启用的用户服务。请确保开机时用户主目录已经可用。
+
+已启用 Linger 时安装器会跳过设置。需要管理员授权时会尝试 sudo。若授权失败，请按提示让管理员启用 Linger，再以普通用户重跑安装命令。通过旧版 `--with-mihomo` 安装的设备也可重跑该命令补齐设置。单独执行 `./install.sh` 只更新 CLI。
+
+依次执行以下命令，预期结果为 `enabled`、`active` 和 `Linger=yes`。
+
+```bash
+systemctl --user is-enabled mihomo-proxy.service
+systemctl --user is-active mihomo-proxy.service
+loginctl show-user "$(id -u)" --property=Linger
+```
 
 代理位于 `127.0.0.1:7890`，控制接口位于 `127.0.0.1:9090`。需要当前终端的下载工具走代理时可执行：
 
