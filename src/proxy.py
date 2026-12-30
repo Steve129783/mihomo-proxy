@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import fcntl
 import getpass
 import http.client
@@ -228,12 +230,12 @@ class SecureRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def download_subscription(url: str) -> bytes:
+def download_subscription(url: str, user_agent: str) -> bytes:
     try:
         parsed = urllib.parse.urlsplit(url)
         if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
             raise RuntimeError("请输入完整的 HTTPS 订阅地址。")
-        request = urllib.request.Request(url, headers={"User-Agent": "mihomo"})
+        request = urllib.request.Request(url, headers={"User-Agent": user_agent})
         with urllib.request.build_opener(SecureRedirect).open(request, timeout=30) as response:
             data = response.read(MAX_DOWNLOAD + 1)
     except urllib.error.HTTPError as exc:
@@ -245,15 +247,61 @@ def download_subscription(url: str) -> bytes:
     return data
 
 
-def merge_subscription(current: str, data: bytes) -> str:
+class SubscriptionFormatError(RuntimeError):
+    """The server may offer a different format to another client."""
+
+
+def parse_subscription(data: bytes) -> dict:
+    yaml = load_yaml_module()
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    data = data.strip()
+    if not data:
+        raise SubscriptionFormatError("订阅返回空内容")
+    # Some endpoints wrap the whole document, including YAML, in Base64.
+    if b":" not in data:
+        compact = b"".join(data.split())
+        try:
+            decoded = base64.b64decode(compact + b"=" * (-len(compact) % 4),
+                                       altchars=b"-_", validate=True)
+        except binascii.Error:
+            decoded = b""
+        if b"://" in decoded or b"proxies:" in decoded:
+            data = decoded.strip()
+    if data.startswith(b"<"):
+        raise SubscriptionFormatError("订阅返回网页，请检查登录或验证要求")
+    if data[:64].partition(b"://")[0].isalnum() and b"://" in data[:64]:
+        raise SubscriptionFormatError("订阅返回节点链接列表，请选择 Clash/Mihomo 格式")
+    try:
+        remote = yaml.safe_load(data)
+    except (yaml.YAMLError, ValueError, RecursionError):
+        raise SubscriptionFormatError("订阅 YAML 解析失败") from None
+    if isinstance(remote, list):
+        remote = {"proxies": remote}
+    if not isinstance(remote, dict) or not {"proxies", "proxy-providers"}.intersection(remote):
+        raise SubscriptionFormatError("响应缺少 proxies，请检查订阅格式或有效期")
+    return remote
+
+
+def fetch_subscription(url: str) -> dict:
+    errors = []
+    for agent in ("clash.meta", "mihomo", "clash"):
+        try:
+            return parse_subscription(download_subscription(url, agent))
+        except SubscriptionFormatError as exc:
+            if str(exc) not in errors:
+                errors.append(str(exc))
+    raise RuntimeError("未取得可用订阅：" + "；".join(errors))
+
+
+def merge_subscription(current: str, remote: dict) -> str:
     yaml = load_yaml_module()
     try:
         local = yaml.safe_load(current)
-        remote = yaml.safe_load(data)
     except (yaml.YAMLError, ValueError, RecursionError):
-        raise RuntimeError("无法解析本机配置或订阅 YAML。") from None
-    if not isinstance(local, dict) or not isinstance(remote, dict):
-        raise RuntimeError("需要 Mihomo YAML 配置。")
+        raise RuntimeError("无法解析本机配置 YAML。") from None
+    if not isinstance(local, dict):
+        raise RuntimeError("本机配置必须是 Mihomo YAML 映射。")
     if remote.get("proxy-providers") or remote.get("rule-providers"):
         raise RuntimeError("当前只支持内联订阅，无法导入外部 provider。")
     nodes = remote.get("proxies")
@@ -421,7 +469,7 @@ def run_subscription(action: str, args: list[str]) -> None:
                 url = args[0] if args else getpass.getpass("订阅地址（隐藏输入）：").strip()
         if not url:
             raise RuntimeError("请先使用 proxy sub set 设置订阅。")
-        new = merge_subscription(old, download_subscription(url))
+        new = merge_subscription(old, fetch_subscription(url))
         if new == old and old_url == url:
             print("订阅配置无变化。")
             return
