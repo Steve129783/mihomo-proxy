@@ -10,6 +10,7 @@ import getpass
 import http.client
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
@@ -83,9 +85,28 @@ def normalize(name: str) -> str:
     return "".join(char for char in name.casefold() if not char.isspace())
 
 
+PLAN_INFO = re.compile(r"^\s*(剩余流量|套餐到期)\s*[:：]\s*(\S.*)$")
+
+
+def node_choices(group: dict) -> list[str]:
+    return [name for name in group.get("all", []) if not PLAN_INFO.match(name)]
+
+
+def show_plan_info() -> None:
+    try:
+        proxies = get_all_proxies()
+    except (RuntimeError, OSError, ValueError):
+        print("套餐信息：暂时无法读取 Mihomo 节点列表")
+        return
+    for name in proxies:
+        match = PLAN_INFO.match(name)
+        if match:
+            print(f"{match[1]}：{match[2]}")
+
+
 def resolve_choice(name: str) -> str:
     selector = api(proxy_path(SELECTOR_GROUP))
-    choices = selector.get("all", [])
+    choices = node_choices(selector)
     if name in choices:
         return name
 
@@ -146,8 +167,11 @@ def cmd_list(show_all: bool = False) -> None:
     group = proxies.get(group_name)
     if not group:
         raise RuntimeError(f"找不到策略组“{group_name}”")
-    names = group.get("all", [])
-    print(f"{group_name}（当前：{group.get('now', '未知')}）")
+    names = node_choices(group)
+    current = group.get("now") or "未知"
+    if PLAN_INFO.match(current):
+        current = "当前选中套餐信息，请重新选择节点"
+    print(f"{group_name}（当前：{current}）")
     for index, name in enumerate(names, 1):
         item = proxies.get(name, {})
         delay = last_delay(item)
@@ -163,11 +187,26 @@ def cmd_test(test_url: str | None = None) -> None:
     url = test_url or CONFIG["TEST_URL"]
     proxies = get_all_proxies()
     group = proxies.get(CANDIDATE_GROUP, {})
-    candidates = group.get("all", [])
+    candidates = node_choices(group)
+    if not candidates:
+        raise RuntimeError("测速组中没有可测试的节点。")
     params = urllib.parse.urlencode({"url": url, "timeout": timeout_ms})
     path = "/group/" + urllib.parse.quote(CANDIDATE_GROUP, safe="") + "/delay?" + params
     print(f"正在测试 {CANDIDATE_GROUP}，目标：{url}")
-    results = api(path, timeout=timeout_ms / 1000 + 10)
+    timeout = timeout_ms / 1000 + 10
+    if len(candidates) == len(group["all"]):
+        results = api(path, timeout=timeout)
+    else:
+        # The group endpoint probes every member, including subscription labels.
+        def measure(name: str) -> int | None:
+            try:
+                return api(proxy_path(name) + "/delay?" + params, timeout=timeout).get("delay")
+            except (RuntimeError, OSError, ValueError, http.client.HTTPException):
+                return None
+
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            delays = pool.map(measure, candidates)
+            results = {name: delay for name, delay in zip(candidates, delays) if delay}
     for name, delay in sorted(results.items(), key=lambda item: item[1]):
         print(f"{name:<24} {delay:>5} ms")
     missing = [name for name in candidates if name not in results]
@@ -516,6 +555,7 @@ def run_subscription(action: str, args: list[str]) -> None:
         print("回滚备份：" + ("可用" if "previous_config" in state else "无"))
         if state.get("groups"):
             print("手动组：{}，测速组：{}".format(*state["groups"]))
+        show_plan_info()
         if PENDING.exists():
             print("上次操作中断，下次写操作将先恢复。")
         return
@@ -562,7 +602,7 @@ def show_help() -> None:
   proxy connections        查看活动连接实际所走线路
   proxy sub set [URL]      设置订阅（省略地址时隐藏输入）
   proxy sub update         更新当前订阅
-  proxy sub status         查看脱敏地址与备份状态
+  proxy sub status         查看订阅、剩余流量、套餐到期及备份状态
   proxy sub rollback       恢复上次配置与订阅地址
   proxy help               显示本帮助
 
