@@ -143,6 +143,9 @@ def cmd_status() -> None:
     proxies = get_all_proxies()
     selector = proxies.get(SELECTOR_GROUP)
     if not selector:
+        if not STATE.exists() and CONFIG["MIHOMO_CONFIG"] == str(Path.home() / ".local/share/mihomo-proxy/config.yaml"):
+            print("Mihomo 已就绪，请运行 proxy sub set 设置订阅。")
+            return
         raise RuntimeError(f"找不到策略组“{SELECTOR_GROUP}”")
     selected = selector.get("now", "未知")
     chain = current_chain(proxies, selected)
@@ -432,6 +435,8 @@ def merge_subscription(current: str, remote: dict) -> tuple:
                 raise RuntimeError(f"订阅中的 {field} 必须为非空列表。")
             local[field] = remote[field]
     pair = adapt_groups(local, old_names, "proxy-groups" not in remote)
+    if not local.get("rules"):
+        local["rules"] = [f"MATCH,{pair[0]}"]
     return yaml.safe_dump(local, allow_unicode=True, sort_keys=False), pair
 
 
@@ -468,6 +473,8 @@ def reload_config(content: str, pair: tuple) -> None:
     api("/configs?force=true", method="PUT", payload={"payload": content}, timeout=45)
     api("/configs")
     proxies = get_all_proxies()
+    if not expected.get("proxies") and not expected.get("proxy-groups"):
+        return
     if any(node["name"] not in proxies for node in expected.get("proxies", [])):
         raise RuntimeError("重载后节点列表不完整。")
     if (candidate not in proxies.get(selector, {}).get("all", [])

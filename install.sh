@@ -7,6 +7,25 @@ config_dir="$HOME/.config/mihomo-proxy"
 config="$config_dir/config"
 target="$bin_dir/proxy"
 
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --with-mihomo ) ]]; then
+    echo "用法：./install.sh [--with-mihomo]" >&2
+    exit 2
+fi
+if [[ ${1:-} == --with-mihomo ]]; then
+    if (( EUID == 0 )); then
+        echo "请以普通用户运行，服务由 systemd --user 管理。" >&2
+        exit 1
+    fi
+    if ! /usr/bin/python3 -B -c 'import yaml' 2>/dev/null; then
+        if ! command -v apt-get >/dev/null || ! command -v sudo >/dev/null; then
+            echo "请先为 /usr/bin/python3 安装 Python 3 和 PyYAML。" >&2
+            exit 1
+        fi
+        sudo apt-get install -y python3 python3-yaml ca-certificates
+    fi
+    /usr/bin/python3 -B "$project/src/bootstrap.py"
+fi
+
 python3 -B "$project/src/proxy.py" help >/dev/null
 mkdir -p "$bin_dir" "$config_dir"
 for path in "$target" "$config"; do
@@ -36,3 +55,6 @@ fi
 chmod 600 "$config"
 mv -fT "$staged_bin" "$target"
 printf '已安装 %s\n用户配置 %s\n' "$target" "$config"
+if [[ ${1:-} == --with-mihomo ]]; then
+    echo 'Mihomo 已就绪。执行 ~/.local/bin/proxy sub set 输入订阅。'
+fi

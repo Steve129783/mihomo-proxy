@@ -2,7 +2,35 @@
 
 通过 Mihomo REST API 在终端查看连接、测试延迟和切换节点。适用于 Linux，依赖 Bash、GNU coreutils 和 Python 3.7+，订阅写操作另需 PyYAML。运行时需要已启用控制接口的 Mihomo。
 
-## 安装与更新
+## 新设备一键安装
+
+适用于使用 systemd 用户会话的 Linux x86_64 和 ARM64 设备。以普通用户登录，确认设备能访问 GitHub Releases。在仓库页面选择 **Code → HTTPS**，复制克隆地址。将下方的 `<owner>` 替换为仓库所属的用户名或组织名，也可以直接使用复制的完整地址。
+
+```bash
+git clone 'https://github.com/<owner>/mihomo-proxy.git'
+cd mihomo-proxy
+./install.sh --with-mihomo
+export PATH="$HOME/.local/bin:$PATH"
+proxy sub set
+proxy status
+```
+
+按提示粘贴 HTTPS 订阅链接。新设备还没有配置 PATH 时，也可直接调用 `~/.local/bin/proxy sub set`。请勿用 sudo 启动安装脚本。Debian/Ubuntu 缺少系统 Python 或 PyYAML 时脚本会调用 sudo 安装依赖。其他发行版请先安装系统 Python 3 和 PyYAML。
+
+安装器从 [Mihomo 官方发布页](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.36) 下载固定版本，按架构核对 SHA-256，再解压至 `~/.local/share/mihomo-proxy/`。控制接口使用随机生成的本机密钥，配置文件权限为 600。首次订阅前默认直连，首次回滚恢复该状态。再次运行会复用已安装的内核和配置。
+
+用户服务 `mihomo-proxy.service` 登录后自动启动。用 `systemctl --user status mihomo-proxy` 查看运行状态。无登录会话也需持续运行的服务器可按需执行 `loginctl enable-linger "$USER"`。
+
+代理位于 `127.0.0.1:7890`，控制接口位于 `127.0.0.1:9090`。需要当前终端的下载工具走代理时可执行：
+
+```bash
+export http_proxy=http://127.0.0.1:7890
+export https_proxy="$http_proxy" HTTP_PROXY="$http_proxy" HTTPS_PROXY="$http_proxy"
+export no_proxy="localhost,127.0.0.1,::1${no_proxy:+,$no_proxy}"
+export NO_PROXY="$no_proxy"
+```
+
+## 已有 Mihomo 或仅更新 CLI
 
 在项目目录以使用代理的普通用户执行：
 
