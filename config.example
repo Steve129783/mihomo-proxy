@@ -1,0 +1,10 @@
+# 本机 Mihomo 控制接口。仅在安装后的用户配置中填写密钥。
+API_URL=http://127.0.0.1:9090
+API_SECRET=
+
+# 手动策略组及其可选的自动测速组
+SELECTOR_GROUP=节点选择
+CANDIDATE_GROUP=自动选择
+
+TEST_URL=https://huggingface.co/favicon.ico
+TIMEOUT_MS=15000
