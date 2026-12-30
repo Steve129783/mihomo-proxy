@@ -8,3 +8,7 @@ CANDIDATE_GROUP=自动选择
 
 TEST_URL=https://huggingface.co/favicon.ico
 TIMEOUT_MS=15000
+
+# 本机 Mihomo 服务使用的完整配置路径与可执行文件
+MIHOMO_CONFIG=/etc/mihomo/config.yaml
+MIHOMO_BIN=mihomo

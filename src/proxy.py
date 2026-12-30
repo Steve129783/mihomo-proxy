@@ -3,9 +3,15 @@
 
 from __future__ import annotations
 
+import fcntl
+import getpass
+import http.client
 import json
 import os
+import subprocess
 import sys
+import tempfile
+import warnings
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -15,6 +21,8 @@ from pathlib import Path
 
 CONFIG_PATH = Path.home() / ".config" / "mihomo-proxy" / "config"
 DEFAULTS = {
+    "MIHOMO_CONFIG": "/etc/mihomo/config.yaml",
+    "MIHOMO_BIN": "mihomo",
     "API_URL": "http://127.0.0.1:9090",
     "API_SECRET": "",
     "SELECTOR_GROUP": "节点选择",
@@ -197,6 +205,230 @@ def cmd_connections() -> None:
         print(f"  {destination:<42} {downloaded:>9.1f} MiB  {chain}")
 
 
+STATE = CONFIG_PATH.with_name("subscription.json")
+PENDING = CONFIG_PATH.with_name("subscription.pending")
+MAX_DOWNLOAD = 16 * 1024 * 1024
+
+
+def load_yaml_module():
+    try:
+        import yaml
+        return yaml
+    except ImportError:
+        system = Path("/usr/bin/python3")
+        if system.exists() and not system.samefile(sys.executable):
+            os.execv(str(system), [str(system), *sys.argv])
+        raise RuntimeError("订阅更新需要 PyYAML，请安装 python3-yaml。") from None
+
+
+class SecureRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme != "https":
+            raise RuntimeError("已拒绝非 HTTPS 重定向。")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def download_subscription(url: str) -> bytes:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
+            raise RuntimeError("请输入完整的 HTTPS 订阅地址。")
+        request = urllib.request.Request(url, headers={"User-Agent": "mihomo"})
+        with urllib.request.build_opener(SecureRedirect).open(request, timeout=30) as response:
+            data = response.read(MAX_DOWNLOAD + 1)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"订阅下载失败，HTTP {exc.code}。") from None
+    except (OSError, ValueError, http.client.HTTPException):
+        raise RuntimeError("订阅下载失败，请检查地址、网络和证书。") from None
+    if len(data) > MAX_DOWNLOAD:
+        raise RuntimeError("订阅超过 16 MiB。")
+    return data
+
+
+def merge_subscription(current: str, data: bytes) -> str:
+    yaml = load_yaml_module()
+    try:
+        local = yaml.safe_load(current)
+        remote = yaml.safe_load(data)
+    except (yaml.YAMLError, ValueError, RecursionError):
+        raise RuntimeError("无法解析本机配置或订阅 YAML。") from None
+    if not isinstance(local, dict) or not isinstance(remote, dict):
+        raise RuntimeError("需要 Mihomo YAML 配置。")
+    if remote.get("proxy-providers") or remote.get("rule-providers"):
+        raise RuntimeError("当前只支持内联订阅，无法导入外部 provider。")
+    nodes = remote.get("proxies")
+    if not isinstance(nodes, list) or not nodes or not all(
+        isinstance(node, dict) and isinstance(node.get("name"), str) and node["name"]
+        for node in nodes
+    ):
+        raise RuntimeError("订阅缺少有效的内联节点。")
+    if len({node["name"] for node in nodes}) != len(nodes):
+        raise RuntimeError("订阅中存在重名节点。")
+    local["proxies"] = nodes
+    for field in ("proxy-groups", "rules"):
+        if field in remote:
+            if not isinstance(remote[field], list) or not remote[field]:
+                raise RuntimeError(f"订阅中的 {field} 必须为非空列表。")
+            local[field] = remote[field]
+    groups = local.get("proxy-groups")
+    if not isinstance(groups, list) or not all(isinstance(g, dict) for g in groups):
+        raise RuntimeError("缺少有效的策略组。")
+    by_name = {g["name"]: g for g in groups if isinstance(g.get("name"), str)}
+    selector = by_name.get(SELECTOR_GROUP, {})
+    candidates = by_name.get(CANDIDATE_GROUP, {})
+    choices = selector.get("proxies")
+    if (selector.get("type") != "select" or not isinstance(choices, list)
+            or CANDIDATE_GROUP not in choices or not candidates.get("proxies")):
+        raise RuntimeError("策略组不兼容，请检查 SELECTOR_GROUP 和 CANDIDATE_GROUP。")
+    return yaml.safe_dump(local, allow_unicode=True, sort_keys=False)
+
+
+def atomic_write(path: Path, text: str) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8",
+                                     delete=False) as temp:
+        try:
+            temp.write(text)
+            temp.flush()
+            os.fsync(temp.fileno())
+            temp.close()
+            os.replace(temp.name, path)
+        finally:
+            if os.path.exists(temp.name):
+                os.unlink(temp.name)
+
+
+def validate_config(path: Path, content: str) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".yaml", mode="w",
+                                     encoding="utf-8") as candidate:
+        candidate.write(content)
+        candidate.flush()
+        try:
+            subprocess.run([CONFIG["MIHOMO_BIN"], "-t", "-d", str(path.parent),
+                            "-f", candidate.name], check=True, timeout=45,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            raise RuntimeError("Mihomo 配置校验失败，请检查节点、规则和 MIHOMO_BIN。") from None
+
+
+def reload_config(content: str) -> None:
+    expected = load_yaml_module().safe_load(content)
+    api("/configs?force=true", method="PUT", payload={"payload": content}, timeout=45)
+    api("/configs")
+    proxies = get_all_proxies()
+    if any(node["name"] not in proxies for node in expected.get("proxies", [])):
+        raise RuntimeError("重载后节点列表不完整。")
+    if (CANDIDATE_GROUP not in proxies.get(SELECTOR_GROUP, {}).get("all", [])
+            or not proxies.get(CANDIDATE_GROUP, {}).get("all")):
+        raise RuntimeError("重载后未找到可用策略组。")
+
+
+def read_state(path: Path) -> dict:
+    state = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(state, dict) or not isinstance(state.get("url"), str):
+        raise RuntimeError("订阅状态文件格式异常。")
+    return state
+
+
+def restore_pending(path: Path) -> None:
+    try:
+        pending = read_state(PENDING)
+        if pending["path"] != str(path):
+            raise RuntimeError("配置路径已更改。")
+        original = pending["previous_config"]
+        atomic_write(path, original)
+        api("/configs?force=true", method="PUT", payload={"payload": original}, timeout=45)
+        api("/configs")
+        PENDING.unlink()
+    except Exception:
+        raise RuntimeError("恢复未完成，请检查 Mihomo API 和配置权限，修复后重试。") from None
+
+
+def apply_config(path: Path, old: str, new: str, old_url: str, url: str) -> None:
+    validate_config(path, new)
+    try:
+        api("/configs")
+    except Exception:
+        raise RuntimeError("无法访问本机控制接口，请检查 API_URL 和 API_SECRET。") from None
+    if path.read_bytes() != old.encode():
+        raise RuntimeError("配置已被其他程序更新，请重试。")
+    # 提交前保留原配置。中途退出时，下次写操作会先恢复。
+    pending = dict(path=str(path), url=url, previous_url=old_url, previous_config=old)
+    atomic_write(PENDING, json.dumps(pending, ensure_ascii=False))
+    try:
+        reload_config(new)
+        atomic_write(path, new)
+        os.replace(PENDING, STATE)
+    except (Exception, KeyboardInterrupt):
+        if PENDING.exists():
+            restore_pending(path)
+            raise RuntimeError("更新失败，已恢复原配置。") from None
+        raise
+
+
+def subscription(args: list[str]) -> None:
+    if not args or args[0] not in ("set", "update", "status", "rollback") or (
+        len(args) > 1 and not (args[0] == "set" and len(args) == 2)
+    ):
+        raise RuntimeError("用法：proxy sub set [URL] | update | status | rollback")
+    action = args[0]
+    try:
+        if action != "status":
+            load_yaml_module()
+        CONFIG_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock = os.open(CONFIG_PATH.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            run_subscription(action, args[1:])
+        finally:
+            os.close(lock)
+    except BlockingIOError:
+        raise RuntimeError("另一个订阅操作正在进行。") from None
+    except (EOFError, KeyboardInterrupt, getpass.GetPassWarning):
+        raise RuntimeError("输入已取消或终端无法隐藏输入。") from None
+    except RuntimeError:
+        raise
+    except Exception:
+        raise RuntimeError("订阅操作失败，请检查配置格式、路径和文件权限。") from None
+
+
+def run_subscription(action: str, args: list[str]) -> None:
+    state = read_state(STATE) if STATE.exists() else {"url": ""}
+    old_url = state["url"]
+    if action == "status":
+        host = urllib.parse.urlsplit(old_url).hostname
+        print("订阅：" + (f"https://{host}/***" if host else "未设置"))
+        print("回滚备份：" + ("可用" if "previous_config" in state else "无"))
+        if PENDING.exists():
+            print("上次操作中断，下次写操作将先恢复。")
+        return
+    path = Path(CONFIG["MIHOMO_CONFIG"]).expanduser().resolve(strict=True)
+    if state.get("path", str(path)) != str(path):
+        raise RuntimeError("订阅记录绑定了其他配置文件，请检查 MIHOMO_CONFIG。")
+    if PENDING.exists():
+        restore_pending(path)
+        raise RuntimeError("上次操作已恢复，请重新执行命令。")
+    old = path.read_bytes().decode("utf-8")
+    if action == "rollback":
+        if "previous_config" not in state:
+            raise RuntimeError("没有可回滚的备份。")
+        new = state["previous_config"]
+        url = state["previous_url"]
+    else:
+        url = old_url
+        if action == "set":
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                url = args[0] if args else getpass.getpass("订阅地址（隐藏输入）：").strip()
+        if not url:
+            raise RuntimeError("请先使用 proxy sub set 设置订阅。")
+        new = merge_subscription(old, download_subscription(url))
+        if new == old and old_url == url:
+            print("订阅配置无变化。")
+            return
+    apply_config(path, old, new, old_url, url)
+    print("已回滚配置和订阅地址。" if action == "rollback" else "订阅已更新并完成热重载。")
+
+
 def show_help() -> None:
     print(
         """用法：
@@ -208,6 +440,10 @@ def show_help() -> None:
   proxy use <节点名>       动态切换到 list 中的节点
   proxy auto               恢复自动选择
   proxy connections        查看活动连接实际所走线路
+  proxy sub set [URL]      设置订阅（省略地址时隐藏输入）
+  proxy sub update         更新当前订阅
+  proxy sub status         查看脱敏地址与备份状态
+  proxy sub rollback       恢复上次配置与订阅地址
   proxy help               显示本帮助
 
 示例：
@@ -228,6 +464,8 @@ def main() -> int:
             cmd_list(len(args) > 1 and args[1].casefold() == "all")
         elif command == "test":
             cmd_test(args[1] if len(args) > 1 else None)
+        elif command == "sub":
+            subscription(args[1:])
         elif command == "use":
             if len(args) < 2:
                 raise RuntimeError("用法：proxy use <节点名>")

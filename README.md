@@ -1,6 +1,6 @@
 # mihomo-proxy
 
-通过 Mihomo REST API 在终端查看连接、测试延迟和切换节点。适用于 Linux，依赖 Bash、GNU coreutils 和 Python 3.7+ 标准库。运行时需要已启用控制接口的 Mihomo。
+通过 Mihomo REST API 在终端查看连接、测试延迟和切换节点。适用于 Linux，依赖 Bash、GNU coreutils 和 Python 3.7+，订阅写操作另需 PyYAML。运行时需要已启用控制接口的 Mihomo。
 
 ## 安装与更新
 
@@ -23,7 +23,7 @@ proxy status
 - `SELECTOR_GROUP` 填写手动选择组名称。将 `CANDIDATE_GROUP` 设为该组内可选的自动测速组，供列表、测速和自动选择使用。
 - `TEST_URL` 指定默认测速地址，`TIMEOUT_MS` 指定超时毫秒数。
 
-在另一台机器上复制或克隆项目后执行同一安装命令，按该设备的策略组和控制接口调整用户配置。Mihomo 核心、订阅与终端代理环境变量由各设备单独管理。
+在另一台机器上复制或克隆项目后执行同一安装命令，按该设备的策略组和控制接口调整用户配置。Mihomo 核心与终端代理环境变量由各设备单独管理。
 
 ## 使用
 
@@ -38,3 +38,32 @@ proxy status
 | `proxy help` | 显示帮助 |
 
 节点切换影响新连接，已有下载需重新连接才能使用新线路。
+
+## 订阅管理
+
+首次设置或更换订阅时，在交互式终端运行：
+
+```bash
+proxy sub set
+```
+
+出现提示后粘贴 HTTPS 订阅链接并回车。输入内容会隐藏。也支持 `proxy sub set 'URL'`，但参数可能出现在终端历史和进程列表中。建议使用隐藏输入。
+
+| 命令 | 行为 |
+| --- | --- |
+| `proxy sub status` | 显示订阅主机名、备份及中断状态，隐藏路径和查询参数 |
+| `proxy sub update` | 用已保存的地址重新下载并应用，内容无变化时保留现有备份 |
+| `proxy sub rollback` | 恢复上一次的配置及订阅地址，首次设置前的地址状态为未设置 |
+
+### 使用条件
+
+- 订阅写操作依赖 PyYAML。优先使用当前 Python 环境，缺少依赖时自动尝试 `/usr/bin/python3`。Debian/Ubuntu 可安装 `python3-yaml`。
+- 在用户配置中，`MIHOMO_CONFIG` 默认指向 `/etc/mihomo/config.yaml`，`MIHOMO_BIN` 默认为 PATH 中的 `mihomo`。请确保配置文件与控制接口属于同一个本机实例，运行用户可读写配置及所在目录，Mihomo 可读取该用户创建的 600 权限文件。
+- 支持包含内联 `proxies` 的 Mihomo YAML，最大 16 MiB。提供 `proxy-groups` 或 `rules` 时整段替换对应部分，省略时沿用本机配置。节点名、组引用和 CLI 策略组须兼容。仅使用可信来源，规则会影响流量走向。外部 provider 和 Base64 节点列表暂不支持。
+- 端口、控制接口、认证、DNS、TUN 等其他字段沿用本机值。写入 YAML 时会重新排版，注释不会保留。
+
+### 验证与恢复
+
+工具先检查 YAML、节点、策略组，再调用 `mihomo -t`。通过后使用控制 API 热重载并核对策略组和节点，验证成功才原子替换磁盘配置。验证范围为配置加载和 API 状态，实际线路可通过 `proxy test` 测试。
+
+订阅地址和一份上次配置保存在用户目录 `~/.config/mihomo-proxy/subscription.json`，权限 600，内容为明文。每次成功变更都会替换上一份备份，回滚后再次回滚可切回。更新失败时工具尝试恢复原配置。若操作中断，保留同目录的 `subscription.pending`，下次写操作会先恢复并提示重试。请将这两个文件留在用户配置目录中。
